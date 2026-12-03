@@ -146,7 +146,7 @@ WORK="$(mktemp -d -t claude-desktop-rpm.XXXXXXXX)"
 
 sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 
-# Walk the apt chain of trust: pinned key -> InRelease signature (and its
+# Walk the apt chain of trust: pinned key -> index signature (InRelease or Release.gpg) (and its
 # Valid-Until, so an old index cannot be replayed) -> Packages checksum ->
 # newest claude-desktop entry. Sets LATEST_VERSION, LATEST_SHA256,
 # LATEST_FILENAME and LATEST_SIZE. Prints nothing on success.
@@ -156,13 +156,29 @@ resolve_latest() {
     anthropic_key | gpg --homedir "$gnupg" --batch --quiet --import 2>/dev/null \
         || die "could not import Anthropic's release key"
 
-    curl -fsS --max-time 60 -o "$WORK/InRelease" "$APT_BASE/dists/stable/InRelease" \
-        || die "could not fetch $APT_BASE/dists/stable/InRelease"
-    # --decrypt on a clearsigned file writes out only the signed text, so
-    # nothing below reads bytes the signature does not cover.
-    status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                  --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
-        || die "InRelease signature check failed"
+    # apt accepts either form of a signed index, and so must we: InRelease
+    # (clearsigned) or Release + Release.gpg (detached signature). The
+    # repository dropped InRelease in early December 2026 and serves only the
+    # detached pair; apt falls back silently, this script used to stop with a
+    # 404. Whichever form is used, $WORK/Release ends up holding exactly the
+    # bytes the signature covers.
+    local d="$APT_BASE/dists/stable"
+    if curl -fsS --max-time 60 -o "$WORK/InRelease" "$d/InRelease" 2>/dev/null; then
+        # --decrypt on a clearsigned file writes out only the signed text, so
+        # nothing below reads bytes the signature does not cover.
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
+            || die "InRelease signature check failed"
+    else
+        curl -fsS --max-time 60 -o "$WORK/Release"     "$d/Release" \
+            || die "could not fetch $d/InRelease nor $d/Release"
+        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$d/Release.gpg" \
+            || die "could not fetch $d/Release.gpg (detached signature for Release)"
+        # A detached signature covers the whole Release file, byte for byte.
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" \
+            || die "Release.gpg signature check failed"
+    fi
     # gpg exits 0 for a mathematically valid signature even when the key has
     # expired or been revoked, so read the status lines. Any bad, expired,
     # revoked or unverifiable signature fails the check. One signature (one
@@ -181,8 +197,8 @@ resolve_latest() {
         }' || verdict=$?
     case "$verdict" in
         0) ;;
-        2) die "InRelease carries a bad, expired or revoked signature; refusing it" ;;
-        *) die "InRelease is not signed by Anthropic's release key $KEY_FPR" ;;
+        2) die "the signed index carries a bad, expired or revoked signature; refusing it" ;;
+        *) die "the signed index is not signed by Anthropic's release key $KEY_FPR" ;;
     esac
 
     valid_until="$(sed -n 's/^Valid-Until: //p' "$WORK/Release")"
