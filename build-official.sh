@@ -150,42 +150,13 @@ sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 # Valid-Until, so an old index cannot be replayed) -> Packages checksum ->
 # newest claude-desktop entry. Sets LATEST_VERSION, LATEST_SHA256,
 # LATEST_FILENAME and LATEST_SIZE. Prints nothing on success.
-resolve_latest() {
-    local gnupg="$WORK/gnupg" status valid_until index want entry
-    mkdir -p -m 700 "$gnupg"
-    anthropic_key | gpg --homedir "$gnupg" --batch --quiet --import 2>/dev/null \
-        || die "could not import Anthropic's release key"
-
-    # apt accepts either form of a signed index, and so must we: InRelease
-    # (clearsigned) or Release + Release.gpg (detached signature). The
-    # repository dropped InRelease in early December 2026 and serves only the
-    # detached pair; apt falls back silently, this script used to stop with a
-    # 404. Whichever form is used, $WORK/Release ends up holding exactly the
-    # bytes the signature covers.
-    local d="$APT_BASE/dists/stable"
-    if curl -fsS --max-time 60 -o "$WORK/InRelease" "$d/InRelease" 2>/dev/null; then
-        # --decrypt on a clearsigned file writes out only the signed text, so
-        # nothing below reads bytes the signature does not cover.
-        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                      --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
-            || die "InRelease signature check failed"
-    else
-        curl -fsS --max-time 60 -o "$WORK/Release"     "$d/Release" \
-            || die "could not fetch $d/InRelease nor $d/Release"
-        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$d/Release.gpg" \
-            || die "could not fetch $d/Release.gpg (detached signature for Release)"
-        # A detached signature covers the whole Release file, byte for byte.
-        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" \
-            || die "Release.gpg signature check failed"
-    fi
-    # gpg exits 0 for a mathematically valid signature even when the key has
-    # expired or been revoked, so read the status lines. Any bad, expired,
-    # revoked or unverifiable signature fails the check. One signature (one
-    # NEWSIG group) must be GOODSIG with a VALIDSIG whose last field, the
-    # signing primary key, is the pinned fingerprint.
-    local verdict=0
-    printf '%s\n' "$status" | awk -v f="$KEY_FPR" '
+# gpg exits 0 for a mathematically valid signature even when the key has
+# expired or been revoked, so read the status lines. Any bad, expired,
+# revoked or unverifiable signature fails the check. One signature (one
+# NEWSIG group) must be GOODSIG with a VALIDSIG whose last field, the
+# signing primary key, is the pinned fingerprint. Returns 0 only then.
+verify_status() {
+    printf '%s\n' "$1" | awk -v f="$KEY_FPR" '
         $2 == "NEWSIG" { g++ }
         $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { bad = 1 }
         $2 == "GOODSIG" { good[g] = 1 }
@@ -194,12 +165,53 @@ resolve_latest() {
             if (bad) exit 2
             for (i in good) if (pinned[i]) exit 0
             exit 1
-        }' || verdict=$?
-    case "$verdict" in
-        0) ;;
-        2) die "the signed index carries a bad, expired or revoked signature; refusing it" ;;
-        *) die "the signed index is not signed by Anthropic's release key $KEY_FPR" ;;
-    esac
+        }'
+}
+
+resolve_latest() {
+    local gnupg="$WORK/gnupg" status valid_until index want entry
+    mkdir -p -m 700 "$gnupg"
+    anthropic_key | gpg --homedir "$gnupg" --batch --quiet --import 2>/dev/null \
+        || die "could not import Anthropic's release key"
+
+    # Two forms of a signed index exist: InRelease (clearsigned) and
+    # Release + Release.gpg (detached signature). Anthropic's repository has
+    # served both broken in turn: early December 2026 it dropped InRelease
+    # (404), mid December it published an InRelease whose embedded signature
+    # is a binary one (sigclass 0x00) that can never verify as clearsigned
+    # text, while Release.gpg stayed good. So: try InRelease, and if it is
+    # missing OR does not pass every check below, try the detached pair.
+    # The fallback is not weaker: it must pass the same pinned-key, status
+    # and Valid-Until checks, and an attacker who can serve a bad InRelease
+    # gains nothing they could not get by serving a bad Release.gpg.
+    # Whichever form passes, $WORK/Release holds exactly the signed bytes.
+    local d="$APT_BASE/dists/stable" form="" why_inrelease=""
+    if curl -fsS --max-time 60 -o "$WORK/InRelease" "$d/InRelease" 2>/dev/null; then
+        # --decrypt on a clearsigned file writes out only the signed text, so
+        # nothing below reads bytes the signature does not cover.
+        if status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                         --output "$WORK/Release.inrelease" --decrypt "$WORK/InRelease" 2>/dev/null)" \
+           && verify_status "$status"; then
+            mv -f "$WORK/Release.inrelease" "$WORK/Release"; form="InRelease"
+        else
+            why_inrelease="InRelease signature does not verify"
+        fi
+    else
+        why_inrelease="InRelease not available"
+    fi
+    if [ -z "$form" ]; then
+        curl -fsS --max-time 60 -o "$WORK/Release"     "$d/Release" \
+            || die "$why_inrelease, and could not fetch $d/Release"
+        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$d/Release.gpg" \
+            || die "$why_inrelease, and could not fetch $d/Release.gpg"
+        # A detached signature covers the whole Release file, byte for byte.
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" \
+            || die "$why_inrelease, and Release.gpg does not verify either; refusing the index"
+        verify_status "$status" \
+            || die "$why_inrelease, and Release.gpg is not a good signature by Anthropic's release key $KEY_FPR"
+        form="Release + Release.gpg"
+    fi
 
     valid_until="$(sed -n 's/^Valid-Until: //p' "$WORK/Release")"
     [ -n "$valid_until" ] || die "the signed index carries no Valid-Until date"
